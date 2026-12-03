@@ -547,7 +547,9 @@ def calculate_area_land_use_score(business_type, zip_counts, zip_land_sq_miles):
 
 
 def calculate_area_traffic_score(roads):
-    """roads: pipeline.get_nearby_roads result for AREA_TRAFFIC_RADIUS, busiest first."""
+    """roads: pipeline.get_nearby_roads result for AREA_TRAFFIC_RADIUS, busiest first (None = unknown)."""
+    if roads is None:
+        return 50.0  # traffic data unavailable - neutral
     return round(_vehicles_to_score(roads[0]["vehicles_per_day"]) if roads else 0.0, 1)
 
 

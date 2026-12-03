@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 from typing import Annotated
 
@@ -39,6 +40,17 @@ SUPPORTED_STATES = {
     "17": "Illinois", "18": "Indiana", "19": "Iowa", "20": "Kansas", "26": "Michigan", "27": "Minnesota",
     "29": "Missouri", "31": "Nebraska", "38": "North Dakota", "39": "Ohio", "46": "South Dakota", "55": "Wisconsin",
 }
+
+# When the federal traffic server is down, each lookup takes ~10 seconds to
+# fail. After one failure, skip traffic lookups for a few minutes so scores
+# still come back quickly (Traffic counts as a neutral 50 meanwhile).
+TRAFFIC_OUTAGE_SKIP_SECONDS = 180
+_traffic_down_since = None
+
+
+def _traffic_recently_down():
+    return _traffic_down_since is not None and time.monotonic() - _traffic_down_since < TRAFFIC_OUTAGE_SKIP_SECONDS
+
 
 # Shortest and longest address text worth sending to the Census geocoder
 MIN_ADDRESS_LENGTH = 5
@@ -280,7 +292,7 @@ def _nearby_businesses_for_map(places, business_type, removed_places=(), filtere
 
 
 def _data_confidence(location, tract, zip_count, places, places_source, pulled_at, access_roads, crime, weights,
-                     zoning):
+                     zoning, traffic_available=True):
     """
     Where each part of the score came from, how current it is, and whether
     it loaded fully - so a user can judge how far to trust the score.
@@ -328,7 +340,10 @@ def _data_confidence(location, tract, zip_count, places, places_source, pulled_a
             add("Nearby businesses (Competition and Land Use)", source, "Pulled live", "live", note)
         sources[-1]["pulled_at"] = pulled_at
 
-    if access_roads:
+    if not traffic_available:
+        add("Traffic counts", "Federal Highway Administration (HPMS)", str(HPMS_YEAR), "missing",
+            "The federal traffic server is temporarily down, so Traffic counted as a neutral 50.")
+    elif access_roads:
         add("Traffic counts", "Federal Highway Administration (HPMS)", str(HPMS_YEAR), "live",
             "Average daily traffic on counted roads within a quarter mile.")
     else:
@@ -380,19 +395,35 @@ def score_location(location, business_type, weights=None, removed_ids=()):
         zip_count = None
         if location["zip_code"]:
             zip_count = get_zip_business_count(location["zip_code"], COMPETITOR_NAICS[business_type])
-        frontage_roads = get_nearby_roads(location["lat"], location["lon"], FRONTAGE_RADIUS, location["state"])
-        setback_roads = get_nearby_roads(location["lat"], location["lon"], SETBACK_RADIUS, location["state"])
-        access_roads = get_nearby_roads(location["lat"], location["lon"], ACCESS_RADIUS, location["state"])
-        site_street = location["street"]
-        if site_street is None:
-            # A map click has no street address - treat the road it's
-            # right on (if any) as the site's street.
-            on_road = get_nearby_roads(location["lat"], location["lon"], ON_ROAD_RADIUS, location["state"])
-            site_street = on_road[0]["road"] if on_road else ""
     except RuntimeError as error:  # e.g. missing CENSUS_API_KEY
         raise HTTPException(status_code=503, detail=str(error))
     except requests.RequestException:
-        raise HTTPException(status_code=503, detail="A Census or traffic data service didn't respond. Please try again in a minute.")
+        raise HTTPException(status_code=503, detail="A Census data service didn't respond. Please try again in a minute.")
+
+    # Federal traffic counts. If that server is down, still score the site:
+    # Traffic counts as a neutral 50 and the result says so.
+    global _traffic_down_since
+    traffic_available = False
+    frontage_roads = setback_roads = access_roads = []
+    site_street = location["street"] or ""
+    if not _traffic_recently_down():
+        try:
+            frontage_roads = get_nearby_roads(location["lat"], location["lon"], FRONTAGE_RADIUS, location["state"])
+            setback_roads = get_nearby_roads(location["lat"], location["lon"], SETBACK_RADIUS, location["state"])
+            access_roads = get_nearby_roads(location["lat"], location["lon"], ACCESS_RADIUS, location["state"])
+            if location["street"] is None:
+                # A map click has no street address - treat the road it's
+                # right on (if any) as the site's street.
+                on_road = get_nearby_roads(location["lat"], location["lon"], ON_ROAD_RADIUS, location["state"])
+                site_street = on_road[0]["road"] if on_road else ""
+            traffic_available = True
+            _traffic_down_since = None
+        except (RuntimeError, requests.RequestException, ValueError):
+            _traffic_down_since = time.monotonic()
+            frontage_roads = setback_roads = access_roads = []
+    if not traffic_available:
+        warnings.append("The federal traffic data service is temporarily down, so Traffic counted as a neutral 50. "
+                        "Try again later for the real traffic score.")
 
     # Nearby places (OpenStreetMap data, via Geoapify or the public
     # servers). If every source fails, fall back to Census ZIP code
@@ -436,7 +467,11 @@ def score_location(location, business_type, weights=None, removed_ids=()):
     competition_result = calculate_competition_score(
         business_type, places or [], zip_count, location["zip_land_sq_miles"], removed_competitors
     )
-    traffic_result = calculate_traffic_score(site_street, frontage_roads, setback_roads, access_roads)
+    if traffic_available:
+        traffic_result = calculate_traffic_score(site_street, frontage_roads, setback_roads, access_roads)
+    else:
+        traffic_result = {"traffic": 50.0, "frontage_score": None, "access_score": None,
+                          "frontage_based_on": {"reason": "traffic data temporarily unavailable", "road": None}}
 
     if places is not None:
         land_use_result = calculate_land_use_score(business_type, places)
@@ -488,7 +523,7 @@ def score_location(location, business_type, weights=None, removed_ids=()):
     return {
         "nearby_businesses": _nearby_businesses_for_map(places, business_type, removed_places, filtered_places),
         "data_confidence": _data_confidence(location, tract, zip_count, places, places_source, pulled_at,
-                                            access_roads, crime, weights, zoning),
+                                            access_roads, crime, weights, zoning, traffic_available),
         "zoning": zoning,
         "crime_details": {**crime, "safety_score": safety},
         "warnings": warnings,

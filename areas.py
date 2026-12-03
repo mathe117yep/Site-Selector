@@ -6,6 +6,8 @@ it's cached per city. After that, switching business types only re-runs
 the math, which takes a moment.
 """
 import math
+
+import requests
 from functools import lru_cache
 
 from pipeline import (CITY_BY_ID, get_site_crime, get_city_areas, get_all_tract_demographics, get_state_demographics, get_named_neighborhoods,
@@ -159,13 +161,19 @@ def _load_city(city_id):
     pad = 0.01  # ~1 km, so roads just outside the city edge still count
     west, south = min(p[0] for p in all_points) - pad, min(p[1] for p in all_points) - pad
     east, north = max(p[0] for p in all_points) + pad, max(p[1] for p in all_points) + pad
-    roads = get_roads_in_area(west, south, east, north, tracts[0]["properties"]["STATE"])
-    road_index = _RoadIndex(roads, AREA_TRAFFIC_RADIUS)
-    tract_roads = {
-        (t["properties"]["COUNTY"], t["properties"]["TRACT"]):
-            road_index.busiest_near(t["properties"]["lat"], t["properties"]["lon"])
-        for t in tracts
-    }
+    try:
+        roads = get_roads_in_area(west, south, east, north, tracts[0]["properties"]["STATE"])
+        road_index = _RoadIndex(roads, AREA_TRAFFIC_RADIUS)
+        tract_roads = {
+            (t["properties"]["COUNTY"], t["properties"]["TRACT"]):
+                road_index.busiest_near(t["properties"]["lat"], t["properties"]["lon"])
+            for t in tracts
+        }
+        traffic_available = True
+    except (RuntimeError, requests.RequestException, ValueError):
+        # Federal traffic server down: Traffic counts as a neutral 50 (None = unknown)
+        tract_roads = {(t["properties"]["COUNTY"], t["properties"]["TRACT"]): None for t in tracts}
+        traffic_available = False
 
     zip_codes = tuple(sorted({z["zip_code"] for z in areas["zip_areas"]}))
     zip_counts = get_zip_business_counts(zip_codes, AREA_NAICS)
@@ -188,6 +196,7 @@ def _load_city(city_id):
         "state_demographics": state_demographics,
         "tract_zips": tract_zips,
         "tract_roads": tract_roads,
+        "traffic_available": traffic_available,
         "zip_counts": zip_counts,
         "tract_labels": tract_labels,
         # City-wide crime is the same for every tract in the city
@@ -203,6 +212,9 @@ def score_city(city_id, business_type, weights=None):
     Charter's Fit Score weights (see scoring.normalize_fit_weights).
     """
     data = _load_city(city_id)
+    if not data["traffic_available"]:
+        # Don't keep a city loaded without traffic - try again next time
+        _load_city.cache_clear()
     safety = calculate_safety_score(data["crime"])
     features = []
 
@@ -278,4 +290,5 @@ def score_city(city_id, business_type, weights=None):
         "business_type": business_type,
         "features": features,
         "suggestions": suggestions,
+        "traffic_available": data["traffic_available"],
     }
